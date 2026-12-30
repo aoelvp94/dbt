@@ -147,7 +147,12 @@
 
   {% endif %}
 
-  {% call statement("main", language=language) %}
+  {# Iceberg REST: creating a new table inside an explicit transaction fails at COMMIT
+     ("Cannot open file ... metadata/...avro"). On the first run and on full refresh the main
+     statement creates the target, so direct-create builds run it autocommit, as before.
+     Incremental runs against an existing table only delete/insert/merge and stay transactional. #}
+  {%- set main_creates_target = existing_relation is none or full_refresh_mode -%}
+  {% call statement("main", language=language, auto_begin=(not (use_direct_create and main_creates_target))) %}
       {{- build_sql }}
   {% endcall %}
 

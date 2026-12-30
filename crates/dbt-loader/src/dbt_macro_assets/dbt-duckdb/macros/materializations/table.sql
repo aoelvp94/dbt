@@ -36,7 +36,9 @@
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
   -- build model
-  {% call statement('main', language=language) -%}
+  {# Iceberg REST: creating a new table inside an explicit transaction fails at COMMIT
+     ("Cannot open file ... metadata/...avro"), so direct-create builds run autocommit, as before. #}
+  {% call statement('main', language=language, auto_begin=(not use_direct_create)) -%}
     {{- create_table_as(False, intermediate_relation, compiled_code, language) }}
   {%- endcall %}
 

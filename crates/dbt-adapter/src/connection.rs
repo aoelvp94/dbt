@@ -39,8 +39,8 @@ use dbt_adapter_engine::error::AdapterError;
 // once, so there is no separate connection-admission gate.
 thread_local! {
     static CONNECTION: pri::TlsConnectionContainer = pri::TlsConnectionContainer::new();
-    // The node that left a transaction open on this thread's Redshift or MotherDuck connection, if
-    // any. Only those manage transactions (see `AdapterImpl::manages_transactions`), so one marker
+    // The node that left a transaction open on this thread's Redshift, MotherDuck, or DuckDB
+    // connection, if any. Only those manage transactions (see `AdapterImpl::manages_transactions`), so one marker
     // per thread is enough. A transaction spans several `execute` calls, so it cannot live in the
     // per-call guard. Whoever retires that connection must clear it, otherwise a new session
     // would be treated as inside a transaction.
@@ -102,7 +102,7 @@ fn slot_of(adapter_type: AdapterType) -> Option<AdapterType> {
 fn clear_open_transaction_of(adapter_type: AdapterType) {
     if matches!(
         slot_of(adapter_type),
-        None | Some(AdapterType::Redshift | AdapterType::MotherDuck)
+        None | Some(AdapterType::Redshift | AdapterType::MotherDuck | AdapterType::DuckDB)
     ) {
         clear_open_transaction();
     }
@@ -218,6 +218,8 @@ pub struct ConnectionGuard<'a> {
     adapter_type: AdapterType,
     /// Whether to return the connection to the thread-local on drop.
     persist: bool,
+    /// Explicitly discarded (e.g. failed rollback or lost session); overrides open-transaction parking.
+    discarded: bool,
     _phantom: PhantomData<&'a ()>,
 }
 
@@ -227,6 +229,7 @@ impl ConnectionGuard<'_> {
             conn: Some(conn),
             adapter_type,
             persist: true,
+            discarded: false,
             _phantom: PhantomData,
         }
     }
@@ -234,6 +237,7 @@ impl ConnectionGuard<'_> {
     /// Do not return the connection to thread-local on drop.
     pub(crate) fn discard_conn_on_drop(&mut self) {
         self.persist = false;
+        self.discarded = true;
     }
 
     /// Discard the connection if a class `08` SQLSTATE says its session is gone, so the next
@@ -270,7 +274,10 @@ impl DerefMut for ConnectionGuard<'_> {
 }
 impl Drop for ConnectionGuard<'_> {
     fn drop(&mut self) {
-        if self.persist {
+        let keep_for_open_txn = !self.discarded
+            && self.adapter_type == AdapterType::DuckDB
+            && open_transaction().is_some();
+        if self.persist || keep_for_open_txn {
             let conn = self.conn.take();
             CONNECTION.with(|c| c.replace(self.adapter_type, conn));
         } else if let Some(conn) = self.conn.as_deref() {
@@ -603,6 +610,54 @@ mod tests {
             drop(guard);
 
             assert!(!tlocal_slot_occupied());
+        });
+    }
+
+    #[test]
+    fn duckdb_guard_is_parked_while_transaction_is_open_and_discarded_after_commit() {
+        run_on_fresh_thread(|| {
+            let opened = RefCell::new(0usize);
+            let borrow = || {
+                borrow_tlocal_connection_impl(AdapterType::DuckDB, None, None, 0, |_, _| {
+                    *opened.borrow_mut() += 1;
+                    Ok(make_conn())
+                })
+                .unwrap()
+            };
+
+            let guard = borrow();
+            set_open_transaction(Some("model.pkg.t".to_string()));
+            drop(guard);
+            assert!(
+                tlocal_slot_occupied(),
+                "open transaction must park DuckDB connection"
+            );
+
+            let guard = borrow();
+            assert_eq!(
+                *opened.borrow(),
+                1,
+                "second borrow must reuse parked connection"
+            );
+            clear_open_transaction();
+            drop(guard);
+            assert!(
+                !tlocal_slot_occupied(),
+                "after commit DuckDB connection must be closed"
+            );
+
+            let mut guard = borrow();
+            set_open_transaction(Some("model.pkg.t".to_string()));
+            guard.discard_conn_on_drop();
+            drop(guard);
+            assert!(
+                !tlocal_slot_occupied(),
+                "explicit discard must override open-transaction parking"
+            );
+            assert!(
+                open_transaction().is_none(),
+                "discard must clear open transaction marker"
+            );
         });
     }
 

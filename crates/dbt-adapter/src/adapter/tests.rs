@@ -1892,6 +1892,50 @@ mod stmt_txn {
         assert!(open_transaction().is_none());
     }
 
+    fn run_duckdb(calls: &[(&str, bool)]) -> (AdapterResult<()>, Session) {
+        run_calls(AdapterType::DuckDB, &[], calls)
+    }
+
+    #[test]
+    fn duckdb_opens_one_transaction_for_auto_begin_statements() {
+        let (result, session) = run_duckdb(&[
+            ("delete from t", true),
+            ("insert into t select 1", true),
+            ("commit", false),
+            ("select 1", false),
+        ]);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            session.executed,
+            [
+                "begin",
+                "delete from t",
+                "insert into t select 1",
+                "commit",
+                "select 1"
+            ]
+        );
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn duckdb_statement_without_auto_begin_does_not_open_a_transaction() {
+        let (_, session) = run_duckdb(&[("select 1", false)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn duckdb_failure_inside_the_transaction_is_not_retried() {
+        let (result, session) = run_duckdb(&[(RETRYABLE_SQL, true)]);
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, ["begin", RETRYABLE_SQL]);
+        assert!(open_transaction().is_none());
+    }
+
     /// What [`run_then_reborrow`] observed.
     struct ReborrowOutcome {
         result: AdapterResult<()>,
