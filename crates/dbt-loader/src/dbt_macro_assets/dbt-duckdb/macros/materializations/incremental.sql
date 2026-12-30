@@ -16,10 +16,13 @@
   -- relations
   {%- set existing_relation = load_cached_relation(this) -%}
   {%- set target_relation = this.incorporate(type='table') -%}
+  {# DIVERGENCE: adapter.build_catalog_relation is Fusion-only (see issue #10659). Under
+     dbt-core (1.x) there is no iceberg table-format routing, so use the standard temp+rename flow. #}
+  {%- set use_direct_create = (adapter.build_catalog_relation(config.model).duckdb_write_strategy in ['direct_create', 'direct_create_as_select']) if dbt_version.startswith('2.') else false -%}
   {%- set temp_relation = make_temp_relation(target_relation)-%}
-  {%- set intermediate_relation = make_intermediate_relation(target_relation)-%}
+  {%- set intermediate_relation = none if use_direct_create else make_intermediate_relation(target_relation)-%}
   {%- set backup_relation_type = 'table' if existing_relation is none else existing_relation.type -%}
-  {%- set backup_relation = make_backup_relation(target_relation, backup_relation_type) -%}
+  {%- set backup_relation = none if use_direct_create else make_backup_relation(target_relation, backup_relation_type) -%}
 
   -- configs
   {%- set unique_key = config.get('unique_key') -%}
@@ -30,12 +33,21 @@
   -- will return None in that case. Otherwise, we get a relation that we can drop
   -- later, before we try to use this name for the current operation. This has to happen before
   -- BEGIN, in a separate transaction
-  {%- set preexisting_intermediate_relation = load_cached_relation(intermediate_relation)-%}
-  {%- set preexisting_backup_relation = load_cached_relation(backup_relation) -%}
+  {%- set preexisting_intermediate_relation = none if use_direct_create else load_cached_relation(intermediate_relation)-%}
+  {%- set preexisting_backup_relation = none if use_direct_create else load_cached_relation(backup_relation) -%}
    -- grab current tables grants config for comparision later on
   {% set grant_config = config.get('grants') %}
-  {{ drop_relation_if_exists(preexisting_intermediate_relation) }}
-  {{ drop_relation_if_exists(preexisting_backup_relation) }}
+  {% if use_direct_create %}
+    {% if full_refresh_mode and existing_relation is not none %}
+      {# Iceberg REST catalogs do not support the temp-table + rename flow, and DuckDB's
+         Iceberg extension rejects CREATE TABLE after DROP TABLE in the same transaction.
+         Drop before BEGIN (drop_relation uses auto_begin=False) so CREATE runs cleanly. #}
+      {{ adapter.drop_relation(existing_relation) }}
+    {% endif %}
+  {% else %}
+    {{ drop_relation_if_exists(preexisting_intermediate_relation) }}
+    {{ drop_relation_if_exists(preexisting_backup_relation) }}
+  {% endif %}
 
   {% set to_drop = [] %}
   {% set python_staging_relation = none %}
@@ -74,8 +86,12 @@
   {% if existing_relation is none %}
     {% set build_sql = create_table_as(False, target_relation, compiled_code, language) %}
   {% elif full_refresh_mode %}
-    {% set build_sql = create_table_as(False, intermediate_relation, compiled_code, language) %}
-    {% set need_swap = true %}
+    {% if use_direct_create %}
+      {% set build_sql = create_table_as(False, target_relation, compiled_code, language) %}
+    {% else %}
+      {% set build_sql = create_table_as(False, intermediate_relation, compiled_code, language) %}
+      {% set need_swap = true %}
+    {% endif %}
   {% else %}
     {% if language == 'python' %}
       {% set build_python = create_table_as(temporary, temp_relation, compiled_code, language) %}
@@ -147,7 +163,7 @@
   {% do apply_grants(target_relation, grant_config, should_revoke=should_revoke) %}
 
   {# Align order with table materialization to avoid MotherDuck alter conflicts #}
-  {% if existing_relation is none or existing_relation.is_view or should_full_refresh() %}
+  {% if not use_direct_create and (existing_relation is none or existing_relation.is_view or should_full_refresh()) %}
     {% do create_indexes(target_relation) %}
   {% endif %}
 

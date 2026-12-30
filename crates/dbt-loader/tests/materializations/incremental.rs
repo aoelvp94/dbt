@@ -5,12 +5,12 @@ use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
 use dbt_schemas_core::dbt_types::RelationType;
-use minijinja::Value;
 use minijinja::dispatch_object::DispatchObject;
+use minijinja::Value;
 
 use crate::macro_test_harness::{
-    MacroTestHarness, MacroTestHarnessBuilder, assert_executed_contains, default_mock_config,
-    executed_sql,
+    assert_executed_contains, default_mock_config, executed_sql, MacroTestHarness,
+    MacroTestHarnessBuilder,
 };
 
 fn incremental_macro_name(adapter_type: AdapterType) -> &'static str {
@@ -809,6 +809,204 @@ mod duckdb {
         let (harness, _) = render_python_incremental_run();
 
         assert_executed_contains(harness.mock(), &format!("drop table if exists {STAGING}"));
+    }
+
+    fn render_sql_incremental_run(
+        write_strategy: &'static str,
+        existing_type: Option<RelationType>,
+        full_refresh: bool,
+    ) -> MacroTestHarness {
+        let harness = MacroTestHarness::for_adapter(ADAPTER)
+            .load_all_macros()
+            .with_stub_functions()
+            .build()
+            .expect("harness should build");
+
+        let existing = existing_type
+            .map(|rel_type| harness.relation("ice_cat", "analytics", "my_incr", Some(rel_type)));
+        let mock = harness.mock();
+        mock.on("get_relation", move |args| {
+            let identifier = args
+                .last()
+                .and_then(|kwargs| kwargs.get_attr("identifier").ok());
+            Ok(
+                match (identifier.as_ref().and_then(|v| v.as_str()), &existing) {
+                    (Some("my_incr"), Some(rel)) => {
+                        RelationObject::new(Arc::clone(rel)).into_value()
+                    }
+                    _ => Value::from(()),
+                },
+            )
+        });
+        mock.on("has_feature", |args| {
+            let feature = args.first().and_then(|v| v.as_str());
+            Ok(Value::from(feature == Some("transactions")))
+        });
+        mock.on("generate_unique_temporary_table_suffix", |_| {
+            Ok(Value::from("__dbt_tmp_test"))
+        });
+        mock.on("build_catalog_relation", move |_| {
+            Ok(Value::from_serialize(BTreeMap::from([(
+                "duckdb_write_strategy",
+                write_strategy,
+            )])))
+        });
+        mock.on("get_column_schema_from_query", |_| {
+            Ok(Value::from_serialize(vec![
+                BTreeMap::from([
+                    ("name", Value::from("id")),
+                    ("quoted", Value::from("\"id\"")),
+                    ("dtype", Value::from("integer")),
+                ]),
+                BTreeMap::from([
+                    ("name", Value::from("v")),
+                    ("quoted", Value::from("\"v\"")),
+                    ("dtype", Value::from("integer")),
+                ]),
+            ]))
+        });
+        mock.on("quote", |args| {
+            let name = args
+                .first()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            Ok(Value::from(format!("\"{name}\"")))
+        });
+        mock.on("get_columns_in_relation", |_| {
+            Ok(Value::from(Vec::<Value>::new()))
+        });
+        mock.on("get_incremental_strategy_macro", |_| {
+            Ok(Value::from_function(
+                |_args: &[Value]| -> Result<Value, minijinja::Error> {
+                    Ok(Value::from("insert into my_incr select * from staging"))
+                },
+            ))
+        });
+        mock.on("commit", |_| Ok(Value::UNDEFINED));
+        mock.on("drop_relation", |_| Ok(Value::UNDEFINED));
+        mock.on("rename_relation", |_| Ok(Value::UNDEFINED));
+        mock.on("parse_index", |_| Ok(Value::UNDEFINED));
+
+        let sql = "select 1 as id, 10 as v";
+        let mut model = BTreeMap::from([
+            ("language", Value::from("sql")),
+            ("compiled_code", Value::from(sql)),
+            (
+                "columns",
+                Value::from_serialize(BTreeMap::<String, Value>::new()),
+            ),
+        ]);
+        model.extend(
+            ["name", "alias"]
+                .into_iter()
+                .map(|key| (key, Value::from("my_incr"))),
+        );
+        let ctx = harness
+            .materialization_context("my_incr", sql)
+            .database("ice_cat")
+            .schema("analytics")
+            .relation_type(RelationType::Table)
+            .config(Value::from_dyn_object(incremental_config_with_options(
+                None,
+                full_refresh,
+                false,
+                true,
+                None,
+                BTreeMap::from([("indexes", Value::from(Vec::<Value>::new()))]),
+            )))
+            .with("model", Value::from_serialize(model))
+            .build();
+        render_incremental(&harness, ADAPTER, ctx)
+            .unwrap_or_else(|e| panic!("DuckDB incremental materialization failed: {e:?}"));
+
+        harness
+    }
+
+    #[test]
+    fn direct_create_full_refresh_drops_and_creates_without_rename() {
+        for strategy in ["direct_create", "direct_create_as_select"] {
+            let harness = render_sql_incremental_run(strategy, Some(RelationType::Table), true);
+            harness
+                .mock()
+                .observed_calls()
+                .assert_called("drop_relation");
+            harness
+                .mock()
+                .observed_calls()
+                .assert_not_called("rename_relation");
+
+            let sqls = executed_sql(harness.mock());
+            let normalized = sqls
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            assert!(
+                !normalized.contains("__dbt_tmp") && !normalized.contains("__dbt_backup"),
+                "{strategy} must not touch intermediate or backup relations, got: {sqls:?}"
+            );
+            assert!(
+                normalized.contains(r#"create table "ice_cat"."analytics"."my_incr""#),
+                "{strategy} should create the target table directly, got: {sqls:?}"
+            );
+            if strategy == "direct_create" {
+                assert!(
+                    normalized.contains("insert into"),
+                    "direct_create should emit CREATE + INSERT, got: {sqls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_create_existing_view_drops_and_creates_without_rename() {
+        let harness = render_sql_incremental_run("direct_create", Some(RelationType::View), false);
+        harness
+            .mock()
+            .observed_calls()
+            .assert_called("drop_relation");
+        harness
+            .mock()
+            .observed_calls()
+            .assert_not_called("rename_relation");
+
+        let sqls = executed_sql(harness.mock());
+        let normalized = sqls
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(
+            normalized.contains(r#"create table "ice_cat"."analytics"."my_incr""#),
+            "got: {sqls:?}"
+        );
+        assert!(!normalized.contains("__dbt_tmp"), "got: {sqls:?}");
+    }
+
+    #[test]
+    fn direct_create_incremental_run_does_not_drop_or_rename() {
+        let harness = render_sql_incremental_run("direct_create", Some(RelationType::Table), false);
+        harness
+            .mock()
+            .observed_calls()
+            .assert_not_called("drop_relation");
+        harness
+            .mock()
+            .observed_calls()
+            .assert_not_called("rename_relation");
+        assert_executed_contains(harness.mock(), "insert into my_incr select * from staging");
+    }
+
+    #[test]
+    fn create_as_select_full_refresh_keeps_intermediate_and_rename() {
+        let harness =
+            render_sql_incremental_run("create_as_select", Some(RelationType::Table), true);
+        harness
+            .mock()
+            .observed_calls()
+            .assert_called("rename_relation");
     }
 }
 
